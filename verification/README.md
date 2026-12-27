@@ -139,7 +139,7 @@ Java line numbers refer to this branch, except for `CodecBeforeFix`.
 | `Bytes.readAt` | `ByteBuffer.allocate` + `channel.read` + `flip` | RecordCodec.java:109-111, 139-141 |
 | `Codec.decode` | `RecordCodec.readRecordAt` | RecordCodec.java:100-159, line by line in comments |
 | `CodecBeforeFix.decode` | `RecordCodec.readRecordAt` before the fix | RecordCodec.java:99-147 (+ 91-94) at commit `1695f13` |
-| `Recovery.recover` | `SegmentManager.recoverDataSegment` | SegmentManager.java:124-152 |
+| `Recovery.recover` | `SegmentManager.recoverDataSegment` | SegmentManager.java:135-164 |
 
 The other files hold proofs only: `ListLemmas.scala`, `ByteLemmas.scala`,
 `RoundTripBeforeFix.scala`, `RoundTrip.scala`, `Integrity.scala`, and the lemmas in
