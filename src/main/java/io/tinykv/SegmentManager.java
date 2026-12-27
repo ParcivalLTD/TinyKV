@@ -43,9 +43,10 @@ public final class SegmentManager implements AutoCloseable {
      * Delete timestamps seen while replaying segments at startup. Only needed for directories from
      * older versions: there a compacted segment got a higher id than the active segment, so a stale
      * copy can be replayed after its delete. Checking against this map keeps deleted keys deleted.
-     * Ties go to the delete, as in {@link Index#remove}.
+     * If both have the same timestamp, the later record in the log wins, as in {@link Index}.
      */
     private final Map<Record.Key, Long> recoveredTombstones = new HashMap<>();
+    private long newestTimestamp;
 
     private volatile Segment active;
     private volatile boolean closed;
@@ -113,6 +114,7 @@ public final class SegmentManager implements AutoCloseable {
                 HintReadResult res = RecordCodec.readHintAt(ch, pos);
                 if (res instanceof HintReadResult.CleanEof) break;
                 if (res instanceof HintReadResult.Success s) {
+                    newestTimestamp = Math.max(newestTimestamp, s.hint().timestamp());
                     indexUnlessDeleted(s.hint().key(), new IndexEntry(s.hint().segmentId(), s.hint().offset(), s.hint().length(), s.hint().timestamp()));
                     covered += s.hint().length();
                     pos += s.bytesRead();
@@ -126,7 +128,7 @@ public final class SegmentManager implements AutoCloseable {
 
     private void indexUnlessDeleted(Record.Key key, IndexEntry entry) {
         Long deletedAt = recoveredTombstones.get(key);
-        if (deletedAt != null && deletedAt >= entry.timestamp()) return;
+        if (deletedAt != null && deletedAt > entry.timestamp()) return;
         index.putIfNewer(key, entry);
     }
 
@@ -139,6 +141,7 @@ public final class SegmentManager implements AutoCloseable {
                 if (res instanceof ReadResult.CleanEof) break;
                 if (res instanceof ReadResult.Success s) {
                     LogRecord rec = s.record();
+                    newestTimestamp = Math.max(newestTimestamp, rec.timestamp());
                     if (rec.isTombstone()) {
                         recoveredTombstones.merge(rec.key(), rec.timestamp(), Math::max);
                         index.remove(rec.key(), rec.timestamp());
@@ -182,6 +185,9 @@ public final class SegmentManager implements AutoCloseable {
         rotateActiveSegment();
         return compactedId;
     }
+
+    /** The newest timestamp found at startup, 0 for an empty store. */
+    public long getNewestTimestamp() { return newestTimestamp; }
 
     public Segment getActiveSegment() { checkOpen(); return active; }
 
