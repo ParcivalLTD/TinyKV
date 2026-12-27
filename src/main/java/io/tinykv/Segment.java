@@ -22,11 +22,12 @@ public final class Segment implements AutoCloseable {
     private final FileChannel channel;
     private final AtomicLong writeOffset;
     private volatile boolean readOnly;
+    private volatile boolean failed;
     private volatile boolean closed;
 
     public record AppendResult(long offset, int length) {}
 
-    private Segment(long id, Path path, FileChannel channel, long initialSize, boolean readOnly) {
+    Segment(long id, Path path, FileChannel channel, long initialSize, boolean readOnly) {
         this.segmentId = id;
         this.path = path;
         this.channel = channel;
@@ -36,7 +37,10 @@ public final class Segment implements AutoCloseable {
     }
 
     public static Segment open(Path dir, long id, boolean readOnly) throws IOException {
-        Path file = dir.resolve(fileNameFor(id));
+        return openFile(dir.resolve(fileNameFor(id)), id, readOnly);
+    }
+
+    static Segment openFile(Path file, long id, boolean readOnly) throws IOException {
         FileChannel ch = readOnly
                 ? FileChannel.open(file, StandardOpenOption.READ)
                 : FileChannel.open(file, StandardOpenOption.CREATE, StandardOpenOption.READ, StandardOpenOption.WRITE);
@@ -62,10 +66,23 @@ public final class Segment implements AutoCloseable {
 
     public synchronized AppendResult append(ByteBuffer buffer) throws IOException {
         checkOpen();
+        checkNotFailed();
         if (readOnly) throw new IllegalStateException("Segment " + segmentId + " is read-only");
         long offset = writeOffset.get();
         int len = buffer.remaining();
-        while (buffer.hasRemaining()) channel.write(buffer);
+        try {
+            while (buffer.hasRemaining()) channel.write(buffer);
+        } catch (IOException e) {
+            // Remove what was written of the record. The next one would land behind it otherwise,
+            // and recovery can't read past half a record.
+            try {
+                truncate(offset);
+            } catch (IOException | RuntimeException e2) {
+                failed = true;
+                e.addSuppressed(e2);
+            }
+            throw e;
+        }
         writeOffset.set(offset + len);
         return new AppendResult(offset, len);
     }
@@ -86,8 +103,19 @@ public final class Segment implements AutoCloseable {
         return RecordCodec.decode(buf);
     }
 
+    /**
+     * Once this fails, the segment takes no more writes until the store is reopened. The kernel may
+     * drop the data it couldn't write, and the next fsync would report success without it.
+     */
     public void force(boolean metaData) throws IOException {
-        if (!closed && channel.isOpen()) channel.force(metaData);
+        if (closed) return; // replaced by a compaction, which syncs what it copies
+        checkNotFailed();
+        try {
+            channel.force(metaData);
+        } catch (IOException e) {
+            failed = true;
+            throw e;
+        }
     }
 
     public synchronized void truncate(long newSize) throws IOException {
@@ -108,6 +136,10 @@ public final class Segment implements AutoCloseable {
     public synchronized void delete() throws IOException {
         close();
         Files.deleteIfExists(path);
+    }
+
+    private void checkNotFailed() throws IOException {
+        if (failed) throw new IOException("An earlier write to segment " + segmentId + " failed, reopen the store");
     }
 
     private void checkOpen() {

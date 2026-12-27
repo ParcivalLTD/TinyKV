@@ -10,7 +10,7 @@ import Crc._
 import Format._
 import ListLemmas._
 
-/** Model of SegmentManager.recoverDataSegment (SegmentManager.java:124-152) and P4.
+/** Model of SegmentManager.recoverDataSegment (SegmentManager.java:135-164) and P4.
   *
   * The Java loop reads a record at `pos`, hands it to the index, and advances `pos` by
   * bytesRead. Here the loop is a recursion on the bytes from `pos` to EOF. What happens
@@ -24,7 +24,7 @@ object Recovery {
     * where this (recursive) call started: at EOF, or where it was truncated.
     */
   case class Recovered(records: List[LogRecord], validLength: Long) extends RecoveryResult
-  /** recoverDataSegment threw CorruptedRecordException (l.147). */
+  /** recoverDataSegment threw CorruptedRecordException (l.159). */
   case class Fatal() extends RecoveryResult
 
   /** `input` is the segment from `pos` to EOF. The precondition says the segment is shorter
@@ -33,17 +33,17 @@ object Recovery {
   def recover(input: List[Byte], isTail: Boolean): RecoveryResult = {
     require(lsize(input) < Long.MaxValue)
     decreases(lsize(input))
-    Codec.decode(input) match {                                 // l.129
-      case CleanEof() => Recovered(Nil[LogRecord](), 0L)        // l.130: break
-      case Success(r, n) =>                                     // l.131-139
+    Codec.decode(input) match {                                 // l.140
+      case CleanEof() => Recovered(Nil[LogRecord](), 0L)        // l.141: break
+      case Success(r, n) =>                                     // l.142-151
         Integrity.p3Integrity(input) // proof step, not behaviour: 22 <= n <= lsize(input), so the loop advances
-        recover(ldrop(input, n.toLong), isTail) match {         // l.139: pos += bytesRead
+        recover(ldrop(input, n.toLong), isTail) match {         // l.151: pos += bytesRead
           case Recovered(rs, len) => Recovered(Cons(r, rs), n.toLong + len)
           case Fatal()            => Fatal()
         }
-      case Corrupted(torn) =>                                   // l.140
-        if (isTail && torn) Recovered(Nil[LogRecord](), 0L)     // l.141-145: truncate(pos)
-        else Fatal()                                            // l.146-148: throw
+      case Corrupted(torn) =>                                   // l.152
+        if (isTail && torn) Recovered(Nil[LogRecord](), 0L)     // l.153-157: truncate(pos)
+        else Fatal()                                            // l.158-160: throw
     }
   }.ensuring(res => res match {
     case Recovered(_, len) => 0L <= len && len <= lsize(input)

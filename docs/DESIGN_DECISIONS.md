@@ -97,6 +97,17 @@ During background compaction, TinyKV writes companion `.hint` files:
 * A `.hint` file contains only `(timestamp, key, fileId, offset, length)` — **no value payloads**.
 * Because values are omitted, `.hint` files are tiny (often $< 2\%$ of the data size).
 * On startup, TinyKV reads the `.hint` files into RAM in milliseconds, achieving cold boot times under 100 ms.
+* A hint file is only used if its records add up to the size of the data file. Otherwise the data file is scanned.
+
+### The order of the files matters
+
+Recovery replays the segments by their number, and only the newest one can end in a torn write. So a compaction
+has to fit its result in between: it reserves the next number for the compacted segment and starts a new active
+segment after it. With segments 1 and 2, the compacted one becomes 3 and new writes go to 4.
+
+The compacted segment is written to a temporary file, synced and renamed, and then the directory is synced as well.
+Before the old segments are deleted, the active one is synced too. A record that wasn't copied because of a newer
+write must not be deleted while that newer write could still get lost.
 
 ---
 

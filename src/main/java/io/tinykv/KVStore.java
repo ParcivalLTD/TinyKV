@@ -87,6 +87,7 @@ public interface KVStore extends AutoCloseable {
         private final Compactor compactor;
         private final GroupCommit groupCommit;
         private final ReentrantLock writeLock = new ReentrantLock();
+        private long lastTimestamp; // guarded by writeLock
         private volatile boolean closed = false;
 
         private Engine(Config config) throws IOException {
@@ -94,6 +95,7 @@ public interface KVStore extends AutoCloseable {
             this.index = new Index();
             this.segmentManager = new SegmentManager(config.getDataDir(), config.getMaxSegmentSizeBytes(), this.index);
             this.segmentManager.initialize();
+            this.lastTimestamp = this.segmentManager.getNewestTimestamp();
             this.compactor = new Compactor(config.getDataDir(), this.segmentManager, this.index);
             this.groupCommit = (config.getSyncPolicy() == SyncPolicy.GROUP_COMMIT)
                     ? new GroupCommit(config.getMaxGroupCommitBatch(), config.getGroupCommitIntervalMs())
@@ -104,15 +106,15 @@ public interface KVStore extends AutoCloseable {
         public void put(byte[] keyBytes, byte[] valueBytes) {
             checkOpen();
             Key key = Key.of(keyBytes);
-            long ts = System.currentTimeMillis();
-            LogRecord record = LogRecord.put(key, valueBytes, ts);
-            ByteBuffer encoded = RecordCodec.encode(record);
 
             Segment active;
             CompletableFuture<Void> commitFuture = null;
 
             writeLock.lock();
             try {
+                long ts = nextTimestamp();
+                ByteBuffer encoded = RecordCodec.encode(LogRecord.put(key, valueBytes, ts));
+
                 if (segmentManager.shouldRotate()) {
                     segmentManager.rotateActiveSegment();
                 }
@@ -168,15 +170,14 @@ public interface KVStore extends AutoCloseable {
             Key key = Key.of(keyBytes);
             if (!index.containsKey(key)) return false;
 
-            long ts = System.currentTimeMillis();
-            LogRecord record = LogRecord.delete(key, ts);
-            ByteBuffer encoded = RecordCodec.encode(record);
-
             CompletableFuture<Void> commitFuture = null;
 
             writeLock.lock();
             try {
                 if (!index.containsKey(key)) return false;
+                long ts = nextTimestamp();
+                ByteBuffer encoded = RecordCodec.encode(LogRecord.delete(key, ts));
+
                 if (segmentManager.shouldRotate()) segmentManager.rotateActiveSegment();
 
                 Segment active = segmentManager.getActiveSegment();
@@ -226,9 +227,10 @@ public interface KVStore extends AutoCloseable {
         @Override
         public void compact() {
             checkOpen();
+            long compactedId;
             writeLock.lock();
             try {
-                segmentManager.rotateActiveSegment();
+                compactedId = segmentManager.rotateForCompaction();
             } catch (IOException e) {
                 throw new StorageException("Rotation before compaction failed", e);
             } finally {
@@ -236,7 +238,7 @@ public interface KVStore extends AutoCloseable {
             }
 
             try {
-                compactor.compact();
+                compactor.compact(compactedId);
             } catch (IOException e) {
                 throw new StorageException("Compaction failed", e);
             }
@@ -253,6 +255,16 @@ public interface KVStore extends AutoCloseable {
             return Stats.of(activeKeys, totalSegments, diskBytes, activeBytes);
         }
 
+        /**
+         * Recovery keeps the record with the newest timestamp, so timestamps have to follow the order
+         * of the log. Taken under the write lock, and never smaller than the last one, because the
+         * system clock can go back.
+         */
+        private long nextTimestamp() {
+            lastTimestamp = Math.max(lastTimestamp, config.getClock().getAsLong());
+            return lastTimestamp;
+        }
+
         private void checkOpen() {
             if (closed) throw new StorageClosedException("KVStore is closed");
         }
@@ -263,13 +275,18 @@ public interface KVStore extends AutoCloseable {
         }
 
         @Override
-        public synchronized void close() {
-            if (!closed) {
+        public void close() {
+            // With the lock no put or delete is halfway through while the group commit thread stops.
+            writeLock.lock();
+            try {
+                if (closed) return;
                 closed = true;
                 if (groupCommit != null) groupCommit.close();
                 try {
                     segmentManager.close();
                 } catch (IOException ignored) {}
+            } finally {
+                writeLock.unlock();
             }
         }
     }

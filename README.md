@@ -38,6 +38,17 @@ What the work found:
 - **Two compaction races** (deleted keys coming back, and reads failing while a segment was
   compacted), found by stress testing and fixed; `CompactionRaceTest` covers them.
 
+**What the proof didn't catch.** P4 is about one segment that was cut off at the end. Older
+segments, hint files, the index and failed writes aren't modelled, and more bugs turned up there in
+December 2026. The worst two: after a compaction and a restart, new writes were gone at the next
+restart, and a key that was deleted and written again within a millisecond was gone after any
+restart. They're fixed, each with a test. Two more tests look for bugs like these on their own:
+
+- `RandomOperationsTest` does random things to the store and to a `HashMap` and compares them,
+  across restarts, torn writes, compactions and clock changes. The old version fails after 10 steps.
+- `KillTest` kills a writing and compacting process with `SIGKILL`, reopens the directory and looks
+  for every acknowledged write. The old version fails within ten kills.
+
 **What is not claimed:** TinyKV itself is not verified. Only the codec and the recovery loop
 are modelled, the Scala-to-Java correspondence was checked by hand, and nothing is proven
 about CRC-32's error detection.
@@ -286,6 +297,40 @@ When exposed publicly (e.g. at `kv.wavebeef.com`), the HTTP server enforces stri
 
 ---
 
+## Write throughput
+
+`./gradlew runWriteBenchmark` compares one fsync per write (`IMMEDIATE`) with batched fsync
+(`GROUP_COMMIT`). 128-byte values, median of 5 runs:
+
+| Writers | `IMMEDIATE`, writes/s | `GROUP_COMMIT`, writes/s | Factor | `GROUP_COMMIT` p99 |
+|---:|---:|---:|---:|---:|
+| 1 | 10,200 | 8,200 | 0.8 | 0.2 ms |
+| 4 | 9,700 | 18,100 | 1.9 | 0.4 ms |
+| 16 | 9,900 | 51,300 | 5.2 | 0.6 ms |
+| 64 | 9,400 | 105,200 | 11.5 | 1.4 ms |
+
+Cloud VM with 2 vCPUs (Xeon, 2.3 GHz), ext4, Java 21, December 2026. A single writer is slower
+with group commit, because it has to wait for another thread. The disk makes a big difference: this
+VM mounts ext4 with `nobarrier`, so a sync only takes about 0.1 ms. On a normal SSD it takes
+longer, so batching should help even more there.
+
+---
+
+## Known limits
+
+- With `GROUP_COMMIT` another thread can read a value before it's synced. If the power fails right
+  then, that value is gone, although somebody has already seen it. `put()` itself only returns
+  after the sync.
+- Interrupting a thread while it reads or writes closes the file for all threads, because
+  `FileChannel` works that way. The store has to be reopened then.
+- After a failed `fsync` the store takes no more writes until it's reopened. Nobody knows what
+  reached the disk at that point.
+- Nothing stops two processes from opening the same directory. They would overwrite each other.
+- A damaged length field in the middle of the newest segment looks like a torn write
+  ([details](verification/README.md#step-5-a-damaged-length-in-the-middle-of-the-tail-segment)).
+
+---
+
 ## Running Locally with Gradle
 
 ```bash
@@ -345,8 +390,14 @@ When exposed publicly (e.g. at `kv.wavebeef.com`), the HTTP server enforces stri
 │   ├── KVStoreTest.java
 │   ├── CompactionAndRotationTest.java
 │   ├── CompactionRaceTest.java    # compaction concurrent with deletes and reads
+│   ├── CompactionOfDamagedSegmentTest.java
+│   ├── RecoveryAfterCompactionTest.java  # restarts and crashes after a compaction
 │   ├── CrashRecoveryTest.java
 │   ├── DurabilityTest.java
+│   ├── FailedWriteTest.java       # full disk, failed fsync
+│   ├── KillTest.java              # kill -9 while writing and compacting
+│   ├── RandomOperationsTest.java  # random operations, compared with a HashMap
+│   ├── TimestampOrderTest.java    # same millisecond, clock going back
 │   ├── RecordCodecTest.java
 │   ├── LengthOverflowTest.java    # regression tests for the length overflow
 │   ├── HintLengthOverflowTest.java

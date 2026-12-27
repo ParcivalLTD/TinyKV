@@ -8,6 +8,7 @@ import io.tinykv.StorageException.CorruptedRecordException;
 import io.tinykv.StorageException.StorageClosedException;
 import java.io.IOException;
 import java.nio.channels.FileChannel;
+import java.nio.file.AccessDeniedException;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -39,12 +40,13 @@ public final class SegmentManager implements AutoCloseable {
     private final AtomicLong nextId = new AtomicLong(1);
 
     /**
-     * Delete timestamps seen while replaying segments at startup. Segments are replayed in id
-     * order, but a compacted segment gets a higher id than the active segment that may hold a
-     * newer tombstone, so a stale copy can be replayed after its delete. Checking against this
-     * map keeps deleted keys deleted. Ties go to the delete, as in {@link Index#remove}.
+     * Delete timestamps seen while replaying segments at startup. Only needed for directories from
+     * older versions: there a compacted segment got a higher id than the active segment, so a stale
+     * copy can be replayed after its delete. Checking against this map keeps deleted keys deleted.
+     * If both have the same timestamp, the later record in the log wins, as in {@link Index}.
      */
     private final Map<Record.Key, Long> recoveredTombstones = new HashMap<>();
+    private long newestTimestamp;
 
     private volatile Segment active;
     private volatile boolean closed;
@@ -57,10 +59,12 @@ public final class SegmentManager implements AutoCloseable {
 
     public synchronized void initialize() throws IOException {
         Files.createDirectories(dataDir);
+        deleteTemporaryFiles();
         List<Long> ids = discoverIds();
 
         if (ids.isEmpty()) {
             active = Segment.open(dataDir, 1L, false);
+            syncDirectory();
             nextId.set(2L);
             return;
         }
@@ -76,8 +80,10 @@ public final class SegmentManager implements AutoCloseable {
             boolean hintLoaded = false;
             if (Files.exists(hintPath)) {
                 try {
-                    loadHint(hintPath);
-                    hintLoaded = true;
+                    // Older versions could append to a segment after its hint was written. Those
+                    // records are only in the data file, so a hint has to account for all of it.
+                    hintLoaded = loadHint(hintPath) == Files.size(dataDir.resolve(Segment.fileNameFor(id)));
+                    if (!hintLoaded) log.warn("Hint for segment {} is incomplete, falling back to data scan", id);
                 } catch (Exception e) {
                     log.warn("Corrupted hint for segment {}, falling back to data scan", id);
                 }
@@ -99,25 +105,30 @@ public final class SegmentManager implements AutoCloseable {
         recoveredTombstones.clear();
     }
 
-    private void loadHint(Path hintPath) throws IOException {
+    /** Returns how many bytes of the data file the hints account for. */
+    private long loadHint(Path hintPath) throws IOException {
+        long covered = 0;
         try (FileChannel ch = FileChannel.open(hintPath, StandardOpenOption.READ)) {
             long pos = 0;
             while (true) {
                 HintReadResult res = RecordCodec.readHintAt(ch, pos);
                 if (res instanceof HintReadResult.CleanEof) break;
                 if (res instanceof HintReadResult.Success s) {
+                    newestTimestamp = Math.max(newestTimestamp, s.hint().timestamp());
                     indexUnlessDeleted(s.hint().key(), new IndexEntry(s.hint().segmentId(), s.hint().offset(), s.hint().length(), s.hint().timestamp()));
+                    covered += s.hint().length();
                     pos += s.bytesRead();
                 } else if (res instanceof HintReadResult.Corrupted c) {
                     throw new CorruptedRecordException("Corrupted hint file: " + c.reason());
                 }
             }
         }
+        return covered;
     }
 
     private void indexUnlessDeleted(Record.Key key, IndexEntry entry) {
         Long deletedAt = recoveredTombstones.get(key);
-        if (deletedAt != null && deletedAt >= entry.timestamp()) return;
+        if (deletedAt != null && deletedAt > entry.timestamp()) return;
         index.putIfNewer(key, entry);
     }
 
@@ -130,6 +141,7 @@ public final class SegmentManager implements AutoCloseable {
                 if (res instanceof ReadResult.CleanEof) break;
                 if (res instanceof ReadResult.Success s) {
                     LogRecord rec = s.record();
+                    newestTimestamp = Math.max(newestTimestamp, rec.timestamp());
                     if (rec.isTombstone()) {
                         recoveredTombstones.merge(rec.key(), rec.timestamp(), Math::max);
                         index.remove(rec.key(), rec.timestamp());
@@ -159,8 +171,23 @@ public final class SegmentManager implements AutoCloseable {
 
         long newId = nextId.getAndIncrement();
         active = Segment.open(dataDir, newId, false);
+        syncDirectory();
         return active;
     }
+
+    /**
+     * Starts a new active segment for the writes that come in during a compaction. Returns the id for
+     * the compacted segment, which is the one before it. That way ids keep the order of the log: old
+     * segments, compacted segment, new writes. Recovery relies on it.
+     */
+    public synchronized long rotateForCompaction() throws IOException {
+        long compactedId = nextId.getAndIncrement();
+        rotateActiveSegment();
+        return compactedId;
+    }
+
+    /** The newest timestamp found at startup, 0 for an empty store. */
+    public long getNewestTimestamp() { return newestTimestamp; }
 
     public Segment getActiveSegment() { checkOpen(); return active; }
 
@@ -184,24 +211,22 @@ public final class SegmentManager implements AutoCloseable {
     }
 
     /** Makes a freshly written compacted segment readable, before the index points at it. */
-    public synchronized void registerCompactedSegment(Segment compacted) {
+    public synchronized void registerCompactedSegment(long id) throws IOException {
         checkOpen();
-        compacted.markReadOnly();
-        sealed.put(compacted.getSegmentId(), compacted);
+        sealed.put(id, Segment.open(dataDir, id, true));
     }
 
-    /** Deletes the segments a compaction replaced, once the index no longer points at them. */
-    public synchronized void removeCompactedSources(List<Long> oldIds) throws IOException {
+    /**
+     * Deletes the segments a compaction replaced, once the index no longer points at them. Oldest
+     * first: if a crash stops this halfway, a tombstone must not be gone before the value it deletes.
+     */
+    public synchronized void removeCompactedSources(List<Segment> sources) throws IOException {
         checkOpen();
-        for (long oldId : oldIds) {
-            Segment old = sealed.remove(oldId);
-            if (old != null) old.delete();
-            Files.deleteIfExists(dataDir.resolve(Segment.hintFileNameFor(oldId)));
+        for (Segment old : sources) {
+            old.delete();
+            sealed.remove(old.getSegmentId());
+            Files.deleteIfExists(dataDir.resolve(Segment.hintFileNameFor(old.getSegmentId())));
         }
-    }
-
-    public long allocateNextSegmentId() {
-        return nextId.getAndIncrement();
     }
 
     public long calculateTotalDiskSizeBytes() {
@@ -212,6 +237,22 @@ public final class SegmentManager implements AutoCloseable {
             }
         } catch (IOException ignored) {}
         return total;
+    }
+
+    /** Until this is done, a power loss can undo that a file was created or renamed. */
+    void syncDirectory() throws IOException {
+        try (FileChannel dir = FileChannel.open(dataDir, StandardOpenOption.READ)) {
+            dir.force(true);
+        } catch (AccessDeniedException e) {
+            // Java can't open directories on Windows.
+        }
+    }
+
+    /** Left over if a crash interrupted a compaction. The old segments are all still there. */
+    private void deleteTemporaryFiles() throws IOException {
+        try (DirectoryStream<Path> s = Files.newDirectoryStream(dataDir, "segment_*.tmp")) {
+            for (Path p : s) Files.delete(p);
+        }
     }
 
     private List<Long> discoverIds() throws IOException {
@@ -234,12 +275,13 @@ public final class SegmentManager implements AutoCloseable {
     public synchronized void close() throws IOException {
         if (!closed) {
             closed = true;
-            if (active != null) {
-                active.force(false);
-                active.close();
+            try {
+                if (active != null) active.force(false);
+            } finally {
+                if (active != null) active.close();
+                for (Segment s : sealed.values()) s.close();
+                sealed.clear();
             }
-            for (Segment s : sealed.values()) s.close();
-            sealed.clear();
         }
     }
 }
