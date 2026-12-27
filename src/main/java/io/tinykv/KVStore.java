@@ -226,9 +226,10 @@ public interface KVStore extends AutoCloseable {
         @Override
         public void compact() {
             checkOpen();
+            long compactedId;
             writeLock.lock();
             try {
-                segmentManager.rotateActiveSegment();
+                compactedId = segmentManager.rotateForCompaction();
             } catch (IOException e) {
                 throw new StorageException("Rotation before compaction failed", e);
             } finally {
@@ -236,7 +237,7 @@ public interface KVStore extends AutoCloseable {
             }
 
             try {
-                compactor.compact();
+                compactor.compact(compactedId);
             } catch (IOException e) {
                 throw new StorageException("Compaction failed", e);
             }

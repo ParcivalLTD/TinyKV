@@ -5,11 +5,13 @@ import io.tinykv.Record.IndexEntry;
 import io.tinykv.Record.Key;
 import io.tinykv.Record.LogRecord;
 import io.tinykv.RecordCodec.ReadResult;
+import io.tinykv.StorageException.CorruptedRecordException;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.List;
@@ -20,7 +22,9 @@ import java.util.Optional;
  *
  * Compaction runs concurrently with writers, so it works in three phases:
  * <ol>
- *   <li>Copy every record that is live right now into a new segment, without touching the index.</li>
+ *   <li>Copy every record that is live right now into a new segment, without touching the index.
+ *       It's written to a temporary file and renamed once it's complete, so a crash never leaves
+ *       half a segment behind.</li>
  *   <li>Register the new segment, so any index entry pointing at it can be read.</li>
  *   <li>Swap each copied key's index entry with a compare-and-set. If the key was overwritten or
  *       deleted during the copy, the swap fails and the newer state wins. Only then are the old
@@ -41,23 +45,49 @@ public final class Compactor {
         this.index = index;
     }
 
-    public synchronized void compact() throws IOException {
-        List<Segment> sealed = segmentManager.getSealedSegments();
-        if (sealed.isEmpty()) return;
+    /** Merges all segments older than {@code compactedId} into one with that id. */
+    public synchronized void compact(long compactedId) throws IOException {
+        List<Segment> sources = new ArrayList<>();
+        for (Segment s : segmentManager.getSealedSegments()) {
+            if (s.getSegmentId() < compactedId) sources.add(s);
+        }
+        if (sources.isEmpty()) return;
 
-        List<Long> oldIds = new ArrayList<>();
-        for (Segment s : sealed) oldIds.add(s.getSegmentId());
-
-        long compactedId = segmentManager.allocateNextSegmentId();
-        Path compactedDataPath = dataDir.resolve(Segment.fileNameFor(compactedId));
+        Path dataPath = dataDir.resolve(Segment.fileNameFor(compactedId));
         Path hintPath = dataDir.resolve(Segment.hintFileNameFor(compactedId));
+        Path temporary = dataDir.resolve(Segment.fileNameFor(compactedId) + ".tmp");
+        List<Swap> swaps;
 
-        Segment compactedSegment = Segment.open(dataDir, compactedId, false);
-        List<Swap> swaps = new ArrayList<>();
-
-        // Phase 1: copy live records. The index still points at the old segments.
         try {
-            for (Segment sourceSeg : sealed) {
+            // Phase 1: copy live records. The index still points at the old segments.
+            swaps = copyLiveRecords(sources, temporary, compactedId);
+            writeHints(hintPath, swaps);
+            Files.move(temporary, dataPath, StandardCopyOption.ATOMIC_MOVE);
+            segmentManager.syncDirectory();
+
+            // Phase 2: make the new segment readable before any index entry points at it.
+            segmentManager.registerCompactedSegment(compactedId);
+        } catch (Exception e) {
+            // The old segments are all still there and in use, so the new files can go.
+            Files.deleteIfExists(temporary);
+            Files.deleteIfExists(dataPath);
+            Files.deleteIfExists(hintPath);
+            throw new IOException("Compaction failed: " + e.getMessage(), e);
+        }
+
+        // Phase 3: swap entries that are still unchanged.
+        for (Swap swap : swaps) index.replaceIfUnchanged(swap.key(), swap.before(), swap.after());
+
+        // Some records weren't copied because there is a newer one. It may not be synced yet, and
+        // without it a power loss would leave neither of the two.
+        segmentManager.getActiveSegment().force(false);
+        segmentManager.removeCompactedSources(sources);
+    }
+
+    private List<Swap> copyLiveRecords(List<Segment> sources, Path target, long compactedId) throws IOException {
+        List<Swap> swaps = new ArrayList<>();
+        try (Segment compactedSegment = Segment.openFile(target, compactedId, false)) {
+            for (Segment sourceSeg : sources) {
                 long segId = sourceSeg.getSegmentId();
                 FileChannel sourceChannel = sourceSeg.getChannel();
                 long pos = 0;
@@ -74,22 +104,22 @@ public final class Compactor {
                                     new IndexEntry(compactedId, app.offset(), app.length(), record.timestamp())));
                         }
                         pos += s.bytesRead();
-                    } else if (res instanceof ReadResult.Corrupted) {
-                        break;
+                    } else if (res instanceof ReadResult.Corrupted c) {
+                        // Going on and deleting this segment would lose every record behind this one.
+                        throw new CorruptedRecordException("Segment " + segId + " at " + pos + ": " + c.reason());
                     }
                 }
             }
             compactedSegment.force(false);
-        } catch (Exception e) {
-            compactedSegment.close();
-            Files.deleteIfExists(compactedDataPath);
-            throw new IOException("Compaction failed: " + e.getMessage(), e);
         }
+        return swaps;
+    }
 
-        // Phase 2: make the new segment readable before any index entry points at it.
-        segmentManager.registerCompactedSegment(compactedSegment);
-
-        // Phase 3: swap entries that are still unchanged; write hints only for those.
+    /**
+     * Lists every copied record, even if its key was changed during the copy. That change is in a
+     * later segment, so recovery replays it afterwards.
+     */
+    private static void writeHints(Path hintPath, List<Swap> swaps) throws IOException {
         try (FileChannel hintChannel = FileChannel.open(
                 hintPath,
                 StandardOpenOption.CREATE,
@@ -97,16 +127,12 @@ public final class Compactor {
                 StandardOpenOption.TRUNCATE_EXISTING
         )) {
             for (Swap swap : swaps) {
-                if (index.replaceIfUnchanged(swap.key(), swap.before(), swap.after())) {
-                    IndexEntry e = swap.after();
-                    ByteBuffer encHint = RecordCodec.encodeHint(
-                            new Hint(e.timestamp(), swap.key(), compactedId, e.offset(), e.length()));
-                    while (encHint.hasRemaining()) hintChannel.write(encHint);
-                }
+                IndexEntry e = swap.after();
+                ByteBuffer encHint = RecordCodec.encodeHint(
+                        new Hint(e.timestamp(), swap.key(), e.segmentId(), e.offset(), e.length()));
+                while (encHint.hasRemaining()) hintChannel.write(encHint);
             }
             hintChannel.force(false);
         }
-
-        segmentManager.removeCompactedSources(oldIds);
     }
 }

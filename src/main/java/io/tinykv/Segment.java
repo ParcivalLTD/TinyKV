@@ -36,7 +36,10 @@ public final class Segment implements AutoCloseable {
     }
 
     public static Segment open(Path dir, long id, boolean readOnly) throws IOException {
-        Path file = dir.resolve(fileNameFor(id));
+        return openFile(dir.resolve(fileNameFor(id)), id, readOnly);
+    }
+
+    static Segment openFile(Path file, long id, boolean readOnly) throws IOException {
         FileChannel ch = readOnly
                 ? FileChannel.open(file, StandardOpenOption.READ)
                 : FileChannel.open(file, StandardOpenOption.CREATE, StandardOpenOption.READ, StandardOpenOption.WRITE);
