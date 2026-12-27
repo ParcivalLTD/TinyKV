@@ -275,12 +275,13 @@ public final class SegmentManager implements AutoCloseable {
     public synchronized void close() throws IOException {
         if (!closed) {
             closed = true;
-            if (active != null) {
-                active.force(false);
-                active.close();
+            try {
+                if (active != null) active.force(false);
+            } finally {
+                if (active != null) active.close();
+                for (Segment s : sealed.values()) s.close();
+                sealed.clear();
             }
-            for (Segment s : sealed.values()) s.close();
-            sealed.clear();
         }
     }
 }

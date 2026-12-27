@@ -275,13 +275,18 @@ public interface KVStore extends AutoCloseable {
         }
 
         @Override
-        public synchronized void close() {
-            if (!closed) {
+        public void close() {
+            // With the lock no put or delete is halfway through while the group commit thread stops.
+            writeLock.lock();
+            try {
+                if (closed) return;
                 closed = true;
                 if (groupCommit != null) groupCommit.close();
                 try {
                     segmentManager.close();
                 } catch (IOException ignored) {}
+            } finally {
+                writeLock.unlock();
             }
         }
     }

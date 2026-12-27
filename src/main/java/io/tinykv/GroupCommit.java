@@ -88,10 +88,10 @@ public final class GroupCommit implements AutoCloseable {
         }
     }
 
+    /** Doesn't interrupt the thread: that would close the file if it's syncing right now. */
     @Override
     public void close() {
         running = false;
-        thread.interrupt();
         try {
             thread.join(2000);
         } catch (InterruptedException ignored) {}
